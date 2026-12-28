@@ -1,0 +1,293 @@
+name: APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.7' }
+      - name: Project
+        run: |
+          mkdir -p app/src/main/java/com/helper/voice app/src/main/assets
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          echo "android.useAndroidX=true" > gradle.properties
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'com.helper.voice'
+            compileSdk 34
+            defaultConfig { applicationId 'com.helper.voice'; minSdk 26; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          dependencies {
+            implementation 'net.java.dev.jna:jna:5.13.0@aar'
+            implementation('com.alphacephei:vosk-android:0.3.47') { transitive = false }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+            <uses-permission android:name="android.permission.WAKE_LOCK"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+            <queries>
+              <intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent>
+              <intent><action android:name="android.intent.action.TTS_SERVICE"/></intent>
+            </queries>
+            <application android:label="Помощник">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+              </activity>
+              <service android:name=".VoiceService" android:foregroundServiceType="microphone"/>
+              <service android:name=".Listener" android:exported="true" android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+                <intent-filter><action android:name="android.service.notification.NotificationListenerService"/></intent-filter>
+              </service>
+            </application>
+          </manifest>
+          EOF
+          cd app/src/main/java/com/helper/voice
+          cat > MainActivity.java <<'EOF'
+          package com.helper.voice;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.*;
+          import android.provider.Settings;
+          import android.widget.*;
+
+          public class MainActivity extends Activity {
+            LinearLayout box;
+            public void onCreate(Bundle b) {
+              super.onCreate(b);
+              box = new LinearLayout(this);
+              box.setOrientation(LinearLayout.VERTICAL);
+              box.setPadding(48, 160, 48, 48);
+              add("🎤 Говорить", () -> {
+                if (VoiceService.instance != null) VoiceService.instance.command();
+                else start();
+              });
+              add("Доступ к уведомлениям", () -> startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)));
+              add("Поверх других окон", () -> startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()))));
+              add("Выключить помощника", () -> stopService(new Intent(this, VoiceService.class)));
+              setContentView(box);
+              requestPermissions(new String[]{"android.permission.RECORD_AUDIO", "android.permission.POST_NOTIFICATIONS"}, 1);
+            }
+            void add(String text, Runnable r) {
+              Button v = new Button(this);
+              v.setText(text);
+              v.setOnClickListener(x -> r.run());
+              box.addView(v);
+            }
+            void start() {
+              if (checkSelfPermission("android.permission.RECORD_AUDIO") == 0)
+                startForegroundService(new Intent(this, VoiceService.class));
+              else Toast.makeText(this, "Разрешите микрофон в настройках", Toast.LENGTH_LONG).show();
+            }
+            public void onRequestPermissionsResult(int c, String[] p, int[] r) { start(); }
+          }
+          EOF
+          cat > Listener.java <<'EOF'
+          package com.helper.voice;
+          import android.app.Notification;
+          import android.service.notification.*;
+
+          public class Listener extends NotificationListenerService {
+            String last = "";
+            public void onNotificationPosted(StatusBarNotification s) {
+              Notification n = s.getNotification();
+              if (!Notification.CATEGORY_MESSAGE.equals(n.category) || (n.flags & Notification.FLAG_GROUP_SUMMARY) != 0) return;
+              CharSequence who = n.extras.getCharSequence(Notification.EXTRA_TITLE);
+              CharSequence text = n.extras.getCharSequence(Notification.EXTRA_TEXT);
+              if (who == null || text == null) return;
+              String id = s.getKey() + text;
+              if (id.equals(last) || VoiceService.instance == null) return;
+              last = id;
+              VoiceService.instance.message(who.toString(), text.toString(), n.contentIntent);
+            }
+          }
+          EOF
+          cat > VoiceService.java <<'EOF'
+          package com.helper.voice;
+          import android.app.*;
+          import android.content.Intent;
+          import android.content.pm.*;
+          import android.os.*;
+          import android.speech.tts.*;
+          import java.util.*;
+          import java.util.function.Consumer;
+          import org.json.JSONObject;
+          import org.vosk.*;
+          import org.vosk.android.*;
+
+          public class VoiceService extends Service implements RecognitionListener {
+            static VoiceService instance;
+            final Handler main = new Handler(Looper.getMainLooper());
+            TextToSpeech tts;
+            Model model;
+            Recognizer rec;
+            SpeechService mic;
+            Consumer<String> answer;
+            boolean busy;
+            PowerManager.WakeLock lock;
+
+            public IBinder onBind(Intent i) { return null; }
+
+            public void onCreate() {
+              super.onCreate();
+              getSystemService(NotificationManager.class).createNotificationChannel(
+                new NotificationChannel("v", "Помощник", NotificationManager.IMPORTANCE_LOW));
+              Notification n = new Notification.Builder(this, "v").setContentTitle("Помощник работает")
+                .setSmallIcon(android.R.drawable.ic_btn_speak_now).build();
+              if (Build.VERSION.SDK_INT >= 30) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+              else startForeground(1, n);
+              lock = getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "helper:mic");
+              lock.acquire();
+              tts = new TextToSpeech(this, status -> {
+                if (status != TextToSpeech.SUCCESS) return;
+                tts.setLanguage(new Locale("ru", "RU"));
+                tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                  public void onStart(String id) {}
+                  public void onError(String id) { if (!id.equals("err")) main.post(() -> end()); }
+                  public void onDone(String id) {
+                    main.postDelayed(() -> { if (id.equals("ask")) listen(7000); else if (id.equals("say")) end(); }, 300);
+                  }
+                });
+              });
+              StorageService.unpack(this, "model-ru", "model",
+                m -> { model = m; instance.say("Я готов"); },
+                e -> say("Не удалось загрузить распознавание"));
+              instance = this;
+            }
+
+            void say(String t) {
+              busy = true;
+              stopMic();
+              if (tts.speak(t, TextToSpeech.QUEUE_FLUSH, null, "say") != TextToSpeech.SUCCESS) end();
+            }
+
+            void ask(String t, Consumer<String> then) {
+              busy = true;
+              answer = then;
+              stopMic();
+              if (tts.speak(t, TextToSpeech.QUEUE_FLUSH, null, "ask") != TextToSpeech.SUCCESS) end();
+            }
+
+            void command() {
+              if (model == null) { say("Подождите, я загружаюсь"); return; }
+              if (!busy) ask("Слушаю", this::run);
+            }
+
+            void listen(int timeout) {
+              try {
+                stopMic();
+                rec = new Recognizer(model, 16000f);
+                mic = new SpeechService(rec, 16000f);
+                if (timeout > 0) mic.startListening(this, timeout);
+                else mic.startListening(this);
+              } catch (Exception e) { tts.speak("Микрофон недоступен", TextToSpeech.QUEUE_FLUSH, null, "err"); busy = false; }
+            }
+
+            void stopMic() {
+              if (mic != null) { mic.stop(); mic.shutdown(); mic = null; rec.close(); }
+            }
+
+            public void onResult(String json) {
+              try {
+                String t = new JSONObject(json).optString("text");
+                if (t.isEmpty()) return;
+                if (answer == null) {
+                  if (!busy && t.contains("джарвис")) main.post(() -> command());
+                  return;
+                }
+                Consumer<String> a = answer;
+                answer = null;
+                main.post(() -> { stopMic(); busy = false; a.accept(t); if (!busy) end(); });
+              } catch (Exception ignored) {}
+            }
+            public void onPartialResult(String s) {}
+            public void onFinalResult(String s) {}
+            public void onError(Exception e) { end(); }
+            public void onTimeout() { end(); }
+            void end() {
+              stopMic();
+              answer = null;
+              busy = false;
+              if (instance != null && model != null) listen(0);
+            }
+
+            void run(String t) {
+              if (t.contains("врем") || t.contains("который час")) {
+                say("Сейчас " + new java.text.SimpleDateFormat("HH:mm").format(new Date()));
+              } else if (t.startsWith("открой ") || t.startsWith("запусти ") || t.startsWith("зайди в ")) {
+                open(t.replaceFirst("^(открой|запусти|зайди в) ", ""));
+              } else say("Не понял команду");
+            }
+
+            void open(String name) {
+              String[][] alias = {{"телеграм", "telegram"}, {"ватсап", "whatsapp"}, {"вотсап", "whatsapp"},
+                {"ютуб", "youtube"}, {"хром", "chrome"}, {"инстаграм", "instagram"}, {"тик ток", "tiktok"}, {"вэ ка", "вк"}};
+              String q = name;
+              for (String[] a : alias) if (name.contains(a[0])) q = a[1];
+              PackageManager pm = getPackageManager();
+              Intent find = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+              for (ResolveInfo r : pm.queryIntentActivities(find, 0)) {
+                String label = r.loadLabel(pm).toString().toLowerCase().replace('ё', 'е');
+                if (label.contains(q.replace('ё', 'е')) || (label.length() > 3 && q.contains(label))) {
+                  say("Открываю " + name);
+                  startActivity(pm.getLaunchIntentForPackage(r.activityInfo.packageName).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                  return;
+                }
+              }
+              say("Не нашёл приложение " + name);
+            }
+
+            void message(String who, String text, PendingIntent chat) {
+              if (busy || model == null) return;
+              String low = text.toLowerCase();
+              boolean voice = low.contains("голосовое") || low.contains("voice message") || low.contains("🎤");
+              if (voice) ask(who + " прислал голосовое. Открыть?", a -> { if (yes(a)) openChat(chat); });
+              else ask("Вам написал " + who + ". Зачитать?", a -> { if (yes(a)) say(text); });
+            }
+
+            boolean yes(String a) {
+              return a.startsWith("да") || a.contains("зачитай") || a.contains("открой") || a.contains("прочитай");
+            }
+
+            void openChat(PendingIntent p) {
+              if (p == null) return;
+              try {
+                ActivityOptions o = ActivityOptions.makeBasic();
+                if (Build.VERSION.SDK_INT >= 34)
+                  o.setPendingIntentBackgroundActivityStartMode(ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED);
+                p.send(this, 0, null, null, null, null, o.toBundle());
+              } catch (Exception e) { say("Не получилось открыть"); }
+            }
+
+            public void onDestroy() {
+              instance = null;
+              main.removeCallbacksAndMessages(null);
+              stopMic();
+              tts.shutdown();
+              lock.release();
+              super.onDestroy();
+            }
+          }
+          EOF
+      - name: Model
+        run: |
+          curl -fLo m.zip https://alphacephei.com/vosk/models/vosk-model-small-ru-0.22.zip
+          unzip -q m.zip
+          mv vosk-model-small-ru-0.22 app/src/main/assets/model-ru
+          date +%s > app/src/main/assets/model-ru/uuid
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: helper-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
